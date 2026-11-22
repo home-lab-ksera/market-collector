@@ -1,6 +1,7 @@
 # market-collector
 
-S&P500 と日経225 の全構成銘柄について、組み入れ・除外の履歴と日足（終値・出来高）を PostgreSQL に保存するバッチです。
+S&P500 と日経225 の全構成銘柄について、組み入れ・除外の履歴と日足（終値・出来高）を PostgreSQL に保存し、
+MVP 条件を満たす銘柄を Slack に通知するバッチです。
 home-lab-k8s の CronJob `market-collector-sp500` / `market-collector-nikkei225`（sandbox）として動きます。
 
 ## 動き
@@ -17,7 +18,8 @@ home-lab-k8s の CronJob `market-collector-sp500` / `market-collector-nikkei225`
 5. 有効な全銘柄の日足を Yahoo Finance から取り、`daily_prices` に upsert する。
    日足の無い銘柄は `BACKFILL_RANGE`（既定 `10y`）、それ以外は `LOOKBACK_RANGE`（既定 `1mo`）を取り直す。値が変わった行だけ更新する。
 6. 取引中でまだ確定していない当日分と、終値か出来高が無い日は保存しない。
-7. 1 銘柄でも価格が取れなければ、残りを処理したうえで終了コード 1 で終わる。
+7. MVP 条件で銘柄を選び、1 つ以上あれば Slack に通知する（下の「MVP 通知」）。
+8. 1 銘柄でも価格が取れないか通知に失敗したら、残りを処理したうえで終了コード 1 で終わる。
 
 `added_on` / `removed_on` は変化を検知した日（JST）で、指数の正式な実施日ではありません。
 初回の実行より前の組み入れ・除外は持ちません（初回の銘柄は初回の日付で組み入れとして記録されます）。
@@ -25,6 +27,22 @@ home-lab-k8s の CronJob `market-collector-sp500` / `market-collector-nikkei225`
 
 Yahoo Finance の chart API は非公式です。応答の形が変わると失敗します。
 日経の CSV は日経の著作物です。取り込んだ一覧を再配布しないでください（このリポジトリのテストは架空のデータを使っています）。
+
+## MVP 通知
+
+有効な構成銘柄のうち、直近 15 営業日で次の 3 つをすべて満たすものを選びます（`src/mvp.rs`）。
+
+| 条件 | 判定 |
+|---|---|
+| M（モメンタム） | 15 日のうち 12 日以上で、終値が前日より上がった |
+| V（出来高） | 15 日目の出来高が 1 日目の 1.25 倍以上 |
+| P（株価） | 15 日目の終値が、期間の直前の日（16 営業日前）の終値の 1.2 倍以上 |
+
+- 最新の取引日がその指数の最新の取引日と違う銘柄（売買停止など）と、日足が 16 本に満たない銘柄は判定しません。
+- 該当があれば、指数と取引日ごとに 1 通を api-hub の `POST /notifications`（`producer=market-collector`、`event_id=mvp:<指数>:<取引日>`）に送ります。
+  条件を満たしている間は毎日通知します。同じ日に再実行しても二重には送りません。
+- 該当が無い日は送りません。
+- 通知の経路だけを確かめるときは `NOTIFY_TEST=1` で実行します。テストの 1 通を送って終わり、収集はしません。
 
 ## 設定
 
@@ -34,6 +52,8 @@ Yahoo Finance の chart API は非公式です。応答の形が変わると失�
 | `LOOKBACK_RANGE` | 日足がある銘柄で毎回取り直す期間。既定 `1mo` |
 | `BACKFILL_RANGE` | 日足の無い銘柄で取る期間。既定 `10y`（`max` で上場来） |
 | `REQUEST_INTERVAL_MS` | Yahoo への要求の間隔。既定 `1000` |
+| `API_HUB_URL` `SLACK_CHANNEL` | MVP 通知の送り先（例: `http://api-hub.sandbox.svc:3000`、`C09DNN3S76D`）。無ければ該当をログに出すだけ |
+| `NOTIFY_TEST` | `1` なら通知のテストだけを行う |
 | `CONSTITUENTS_URL` `YAHOO_BASE_URL` `USER_AGENT` | 取得先と User-Agent の上書き（テスト用） |
 | `PGHOST` `PGUSER` `PGDATABASE` `PGPASSWORD` `PGSSLROOTCERT` | 共用 PostgreSQL への接続（`verify-full`） |
 | `DATABASE_URL` | 指定すると `PG*` より優先する（ローカル用） |

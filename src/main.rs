@@ -2,9 +2,10 @@
 //! 対象の指数は `MARKET`（`sp500` か `nikkei225`）で 1 つ選ぶ。
 //! 構成銘柄が取れないときは同期も価格の取得もせずに失敗する。
 //! 価格は 1 銘柄でも失敗したら、残りを続けたうえで終了コード 1 にする（CronJob の失敗として通知させる）。
+//! 最後に MVP 条件で銘柄を選び、該当があれば Slack に通知する（`mvp`、`notify`）。
 use anyhow::{Context, Result};
 use jiff::{Timestamp, tz::Offset};
-use market_collector::{config::Market, constituents, db, yahoo};
+use market_collector::{config::Market, constituents, db, mvp, notify, yahoo};
 use std::{env, process::ExitCode, time::Duration};
 
 fn env_or(name: &str, default: &str) -> String {
@@ -31,6 +32,22 @@ async fn main() -> Result<ExitCode> {
         ))
         .timeout(Duration::from_secs(60))
         .build()?;
+    // 通知の経路（api-hub → Slack）だけを確かめる。収集はしない。
+    if env::var("NOTIFY_TEST").is_ok_and(|v| v == "1") {
+        let event_id = format!("test:{}:{}", market.as_str(), Timestamp::now().as_second());
+        let text = format!("market-collector の通知テストです（{}）。", market.as_str());
+        notify::send(
+            &http,
+            &env::var("API_HUB_URL").context("API_HUB_URL is required")?,
+            &env::var("SLACK_CHANNEL").context("SLACK_CHANNEL is required")?,
+            &event_id,
+            &text,
+        )
+        .await?;
+        println!("notify test sent: {event_id}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let pool = db::connect().await?;
     db::migrate(&pool).await?;
 
@@ -49,7 +66,7 @@ async fn main() -> Result<ExitCode> {
     );
 
     let yahoo = yahoo::Client::new(
-        http,
+        http.clone(),
         env_or("YAHOO_BASE_URL", "https://query1.finance.yahoo.com"),
     );
     let members = db::active_members(&pool, market).await?;
@@ -85,10 +102,68 @@ async fn main() -> Result<ExitCode> {
         members.len(),
         failed.len()
     );
-    if failed.is_empty() {
+    // 価格の取得に一部失敗していても、取れた銘柄で判定する。
+    let screened = screen(&pool, &http, market).await;
+    if let Err(e) = &screened {
+        eprintln!("mvp: {e:#}");
+    }
+    if failed.is_empty() && screened.is_ok() {
         Ok(ExitCode::SUCCESS)
     } else {
-        eprintln!("failed: {}", failed.join(", "));
+        if !failed.is_empty() {
+            eprintln!("failed: {}", failed.join(", "));
+        }
         Ok(ExitCode::FAILURE)
     }
+}
+
+/// MVP 条件を満たす銘柄を選び、1 つ以上あれば Slack に通知する。
+/// `API_HUB_URL` と `SLACK_CHANNEL` が無ければ、ログに出すだけにする。
+async fn screen(pool: &sqlx::PgPool, http: &reqwest::Client, market: Market) -> Result<()> {
+    let symbols = db::recent_bars(pool, market, mvp::WINDOW as i64 + 1).await?;
+    let Some(date) = symbols
+        .iter()
+        .filter_map(|(_, _, bars)| bars.last().map(|b| b.date))
+        .max()
+    else {
+        println!("mvp: no recent prices");
+        return Ok(());
+    };
+    let hits: Vec<notify::Hit> = symbols
+        .into_iter()
+        .filter_map(|(symbol, name, bars)| {
+            mvp::evaluate(&bars).map(|signal| notify::Hit {
+                symbol,
+                name,
+                signal,
+            })
+        })
+        .collect();
+    println!(
+        "mvp: {} {date}: {} hits [{}]",
+        market.as_str(),
+        hits.len(),
+        hits.iter()
+            .map(|h| h.symbol.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let (Ok(api_hub), Ok(channel)) = (env::var("API_HUB_URL"), env::var("SLACK_CHANNEL")) else {
+        println!("mvp: API_HUB_URL or SLACK_CHANNEL is not set; not notifying");
+        return Ok(());
+    };
+    let text = notify::message(market, date, &hits);
+    notify::send(
+        http,
+        &api_hub,
+        &channel,
+        &notify::event_id(market, date),
+        &text,
+    )
+    .await?;
+    println!("mvp: notified {channel}");
+    Ok(())
 }

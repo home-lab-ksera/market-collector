@@ -1,5 +1,5 @@
 //! 共用 PostgreSQL への接続、構成銘柄の同期、日足の upsert。
-use crate::{config::Market, constituents::Constituent, yahoo::Chart};
+use crate::{config::Market, constituents::Constituent, mvp, yahoo::Chart};
 use anyhow::{Result, bail};
 use jiff::civil::Date;
 use sqlx::{
@@ -140,12 +140,53 @@ pub async fn upsert_prices(pool: &PgPool, symbol: &str, chart: &Chart) -> Result
     Ok(result.rows_affected())
 }
 
+/// MVP の判定に使う、有効な構成銘柄ごとの直近 `n` 本の日足（古い順）と社名。
+/// 最新の取引日がその指数の最新の取引日と違う銘柄（売買停止など）は除く。
+pub async fn recent_bars(
+    pool: &PgPool,
+    market: Market,
+    n: i64,
+) -> Result<Vec<(String, String, Vec<mvp::Bar>)>> {
+    let rows: Vec<(String, String, String, f64, i64)> = sqlx::query_as(
+        "WITH members AS (
+             SELECT symbol, name FROM index_memberships WHERE market = $1 AND removed_on IS NULL),
+         ranked AS (
+             SELECT p.symbol, p.trade_date, p.close, p.volume,
+                    row_number() OVER (PARTITION BY p.symbol ORDER BY p.trade_date DESC) AS rn,
+                    max(p.trade_date) OVER (PARTITION BY p.symbol) AS latest
+             FROM daily_prices p JOIN members m USING (symbol)
+             WHERE p.trade_date > CURRENT_DATE - 90)
+         SELECT r.symbol, m.name, r.trade_date::text, r.close::float8, r.volume
+         FROM ranked r JOIN members m USING (symbol)
+         WHERE r.rn <= $2 AND r.latest = (SELECT max(latest) FROM ranked)
+         ORDER BY r.symbol, r.trade_date",
+    )
+    .bind(market.as_str())
+    .bind(n)
+    .fetch_all(pool)
+    .await?;
+    let mut out: Vec<(String, String, Vec<mvp::Bar>)> = Vec::new();
+    for (symbol, name, date, close, volume) in rows {
+        let bar = mvp::Bar {
+            date: date.parse()?,
+            close,
+            volume,
+        };
+        match out.last_mut() {
+            Some((s, _, bars)) if *s == symbol => bars.push(bar),
+            _ => out.push((symbol, name, vec![bar])),
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::yahoo::DailyBar;
 
-    // TEST_DATABASE_URL の DB で実行する: cargo test -- --ignored --test-threads=1
+    // TEST_DATABASE_URL のテスト専用 DB で実行する: cargo test -- --ignored --test-threads=1
+    // 同期は指数全体を対象にするため、各テストは index_memberships を空にしてから始める。
     async fn pool() -> PgPool {
         let url = env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
         let pool = PgPool::connect(&url).await.unwrap();
@@ -168,7 +209,7 @@ mod tests {
     #[ignore]
     async fn sync_tracks_additions_removals_and_readditions() {
         let pool = pool().await;
-        sqlx::query("DELETE FROM index_memberships WHERE symbol LIKE 'TST%'")
+        sqlx::query("DELETE FROM index_memberships")
             .execute(&pool)
             .await
             .unwrap();
@@ -236,7 +277,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(r.removed.is_empty());
+        assert!(r.removed.iter().all(|s| !s.starts_with("TST")), "{r:?}");
         let active = active_members(&pool, m).await.unwrap();
         let active: Vec<_> = active
             .iter()
@@ -293,5 +334,55 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(close, "3380.0000");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn recent_bars_skips_stale_symbols() {
+        let pool = pool().await;
+        sqlx::query("DELETE FROM index_memberships")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM daily_prices WHERE symbol LIKE 'RB%'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let today = d("2026-11-20");
+        sync_memberships(
+            &pool,
+            Market::Nikkei225,
+            &[c("RBA.T", "A"), c("RBB.T", "B")],
+            today,
+        )
+        .await
+        .unwrap();
+        let chart = |days: i64| Chart {
+            currency: "JPY".into(),
+            bars: (0..days)
+                .map(|i| DailyBar {
+                    date: jiff::tz::Offset::constant(9)
+                        .to_datetime(jiff::Timestamp::now())
+                        .date()
+                        .saturating_sub(jiff::Span::new().days(days - 1 - i)),
+                    close: 100.0 + i as f64,
+                    volume: 10,
+                })
+                .collect(),
+        };
+        upsert_prices(&pool, "RBA.T", &chart(20)).await.unwrap();
+        let mut stale = chart(20);
+        stale.bars.pop();
+        upsert_prices(&pool, "RBB.T", &stale).await.unwrap();
+        let got = recent_bars(&pool, Market::Nikkei225, 16).await.unwrap();
+        let got: Vec<_> = got.iter().filter(|(s, _, _)| s.starts_with("RB")).collect();
+        assert_eq!(got.len(), 1);
+        let (symbol, name, bars) = got[0];
+        assert_eq!(
+            (symbol.as_str(), name.as_str(), bars.len()),
+            ("RBA.T", "A", 16)
+        );
+        assert_eq!(bars.last().unwrap().close, 119.0);
+        assert!(bars.windows(2).all(|w| w[0].date < w[1].date));
     }
 }
