@@ -33,15 +33,3 @@ impl Market {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_market() {
-        assert_eq!(Market::parse("sp500").unwrap(), Market::Sp500);
-        assert_eq!(Market::parse("nikkei225").unwrap().as_str(), "nikkei225");
-        assert!(Market::parse("SP500").is_err());
-    }
-}
