@@ -55,3 +55,5 @@ jobs:
     with:
       image_name: market-collector
       test_target: test
+      # OCI の A1（arm64）でも動かす（home-lab-k8s/tasks/oci-cluster.md）。
+      platforms: linux/amd64,linux/arm64
