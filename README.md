@@ -18,8 +18,9 @@ home-lab-k8s の CronJob `market-collector-sp500` / `market-collector-nikkei225`
 5. 有効な全銘柄の日足を Yahoo Finance から取り、`daily_prices` に upsert する。
    日足の無い銘柄は `BACKFILL_RANGE`（既定 `10y`）、それ以外は `LOOKBACK_RANGE`（既定 `1mo`）を取り直す。値が変わった行だけ更新する。
 6. 取引中でまだ確定していない当日分と、終値か出来高が無い日は保存しない。
-7. MVP 条件で銘柄を選び、1 つ以上あれば Slack に通知する（下の「MVP 通知」）。
-8. 1 銘柄でも価格が取れないか通知に失敗したら、残りを処理したうえで終了コード 1 で終わる。
+7. MVP 条件で銘柄を選び、1 つ以上あれば記録して Slack に通知する（下の「MVP 通知」）。
+8. 該当日から 1 か月が経った該当について、その間の値動きを Slack に報告する（下の「1 か月後の報告」）。
+9. 1 銘柄でも価格が取れないか通知に失敗したら、残りを処理したうえで終了コード 1 で終わる。
 
 `added_on` / `removed_on` は変化を検知した日（JST）で、指数の正式な実施日ではありません。
 初回の実行より前の組み入れ・除外は持ちません（初回の銘柄は初回の日付で組み入れとして記録されます）。
@@ -43,6 +44,16 @@ Yahoo Finance の chart API は非公式です。応答の形が変わると失�
   条件を満たしている間は毎日通知します。同じ日に再実行しても二重には送りません。
 - 該当が無い日は送りません。
 - 通知の経路だけを確かめるときは `NOTIFY_TEST=1` で実行します。テストの 1 通を送って終わり、収集はしません。
+
+### 1 か月後の報告
+
+該当は `mvp_signals` に記録し、該当日の 1 か月後の日がその指数の最新の取引日以前になった最初の実行で、該当日ごとに 1 通を送ります（`event_id=mvp-review:<指数>:<該当日>`、`src/review.rs`）。
+
+- 銘柄ごとに、該当日の終値から 1 か月後の日（休場ならその前の取引日）の終値までの変化率と、その間の終値の最高・最安を出します。最後に平均と上昇した銘柄の数を付けます。
+- 条件を満たしている間は毎日該当するので、同じ銘柄が続く日付の報告に何度も現れます。
+- 指数から外れた銘柄は日足が途切れるので、最後の日までの値動きを日付付きで出します。
+- 送れた該当日だけ報告済み（`reviewed_at`）にします。失敗した分は次の実行で送り直します。
+- 送り先が無いときはログに出すだけで、報告済みにはしません。
 
 ## 設定
 
@@ -69,6 +80,11 @@ index_memberships (
 daily_prices (
   symbol text, trade_date date,      -- 主キー。trade_date は取引所の現地日付
   currency text, close numeric(18,4), volume bigint, fetched_at timestamptz
+)
+mvp_signals (
+  market text, signal_date date,     -- 主キー（market, signal_date, symbol）
+  symbol text, name text,
+  reviewed_at timestamptz            -- 1 か月後の報告を送った時刻
 )
 ```
 

@@ -1,5 +1,5 @@
-//! 共用 PostgreSQL への接続、構成銘柄の同期、日足の upsert。
-use crate::{config::Market, constituents::Constituent, mvp, yahoo::Chart};
+//! 共用 PostgreSQL への接続、構成銘柄の同期、日足の upsert、MVP 該当の記録。
+use crate::{config::Market, constituents::Constituent, mvp, review, yahoo::Chart};
 use anyhow::{Result, bail};
 use jiff::civil::Date;
 use sqlx::{
@@ -178,6 +178,106 @@ pub async fn recent_bars(
         }
     }
     Ok(out)
+}
+
+/// MVP の該当銘柄を記録する。同じ指数・取引日・銘柄はすでにあれば何もしない（最初の記録を正とする）。
+pub async fn record_signals(
+    pool: &PgPool,
+    market: Market,
+    date: Date,
+    hits: &[(&str, &str)],
+) -> Result<()> {
+    let symbols: Vec<&str> = hits.iter().map(|h| h.0).collect();
+    let names: Vec<&str> = hits.iter().map(|h| h.1).collect();
+    sqlx::query(
+        "INSERT INTO mvp_signals (market, signal_date, symbol, name)
+         SELECT $1, $2::date, s, n FROM unnest($3::text[], $4::text[]) AS t(s, n)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(market.as_str())
+    .bind(date.to_string())
+    .bind(&symbols)
+    .bind(&names)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// まだ報告していない該当のうち、該当日の 1 か月後が `latest`（その指数の最新の取引日）までに来たもの。
+/// 値動きは該当日の終値から、1 か月後の日（休場ならその前の取引日）の終値まで。
+/// 高値・安値は該当日の翌日から 1 か月後の日までの終値の最大・最小。日足が無ければ `None`。
+pub async fn due_reviews(
+    pool: &PgPool,
+    market: Market,
+    latest: Date,
+) -> Result<Vec<(Date, Vec<review::Outcome>)>> {
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        Option<f64>,
+        Option<String>,
+        Option<f64>,
+        Option<f64>,
+        Option<f64>,
+    )> = sqlx::query_as(
+        "WITH due AS (
+             SELECT signal_date, symbol, name, (signal_date + interval '1 month')::date AS target
+             FROM mvp_signals
+             WHERE market = $1 AND reviewed_at IS NULL
+               AND (signal_date + interval '1 month')::date <= $2::date)
+         SELECT d.signal_date::text, d.symbol, d.name, b.close::float8,
+                e.trade_date::text, e.close::float8, x.high::float8, x.low::float8
+         FROM due d
+         LEFT JOIN daily_prices b ON b.symbol = d.symbol AND b.trade_date = d.signal_date
+         LEFT JOIN LATERAL (
+             SELECT trade_date, close FROM daily_prices p
+             WHERE p.symbol = d.symbol AND p.trade_date > d.signal_date AND p.trade_date <= d.target
+             ORDER BY trade_date DESC LIMIT 1) e ON true
+         LEFT JOIN LATERAL (
+             SELECT max(close) AS high, min(close) AS low FROM daily_prices p
+             WHERE p.symbol = d.symbol AND p.trade_date > d.signal_date AND p.trade_date <= d.target) x ON true
+         ORDER BY d.signal_date, d.symbol",
+    )
+    .bind(market.as_str())
+    .bind(latest.to_string())
+    .fetch_all(pool)
+    .await?;
+    let mut out: Vec<(Date, Vec<review::Outcome>)> = Vec::new();
+    for (date, symbol, name, base, end_date, end, high, low) in rows {
+        let date: Date = date.parse()?;
+        let end = match (end_date, end) {
+            (Some(d), Some(c)) => Some((d.parse()?, c)),
+            _ => None,
+        };
+        let outcome = review::Outcome {
+            symbol,
+            name,
+            base,
+            end,
+            high,
+            low,
+        };
+        match out.last_mut() {
+            Some((d, list)) if *d == date => list.push(outcome),
+            _ => out.push((date, vec![outcome])),
+        }
+    }
+    Ok(out)
+}
+
+/// 該当日の報告を済ませた印を付ける。
+pub async fn mark_reviewed(pool: &PgPool, market: Market, date: Date) -> Result<()> {
+    sqlx::query(
+        "UPDATE mvp_signals SET reviewed_at = now()
+         WHERE market = $1 AND signal_date = $2::date AND reviewed_at IS NULL",
+    )
+    .bind(market.as_str())
+    .bind(date.to_string())
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -384,5 +484,101 @@ mod tests {
         );
         assert_eq!(bars.last().unwrap().close, 119.0);
         assert!(bars.windows(2).all(|w| w[0].date < w[1].date));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn reviews_signals_one_month_later_once() {
+        let pool = pool().await;
+        sqlx::query("DELETE FROM mvp_signals")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM daily_prices WHERE symbol LIKE 'RV%'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let m = Market::Sp500;
+        let bars = |closes: &[(&str, f64)]| Chart {
+            currency: "USD".into(),
+            bars: closes
+                .iter()
+                .map(|&(date, close)| DailyBar {
+                    date: d(date),
+                    close,
+                    volume: 10,
+                })
+                .collect(),
+        };
+        // 1 か月後の 2026-12-20 は日曜なので、その前の取引日 12-18 で測る。12-21 は期間の外。
+        upsert_prices(
+            &pool,
+            "RVA",
+            &bars(&[
+                ("2026-11-20", 100.0),
+                ("2026-11-23", 130.0),
+                ("2026-12-01", 90.0),
+                ("2026-12-18", 110.0),
+                ("2026-12-21", 200.0),
+            ]),
+        )
+        .await
+        .unwrap();
+        // 指数から外れて 12-01 で日足が途切れた。
+        upsert_prices(
+            &pool,
+            "RVB",
+            &bars(&[("2026-11-20", 50.0), ("2026-12-01", 40.0)]),
+        )
+        .await
+        .unwrap();
+        record_signals(&pool, m, d("2026-11-20"), &[("RVA", "A"), ("RVB", "B")])
+            .await
+            .unwrap();
+        record_signals(&pool, m, d("2026-11-23"), &[("RVA", "A")])
+            .await
+            .unwrap();
+        // 別の指数の該当は対象外。
+        record_signals(&pool, Market::Nikkei225, d("2026-11-20"), &[("RVA", "A")])
+            .await
+            .unwrap();
+
+        assert!(
+            due_reviews(&pool, m, d("2026-12-18"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let due = due_reviews(&pool, m, d("2026-12-21")).await.unwrap();
+        assert_eq!(due.len(), 1);
+        let (date, outcomes) = &due[0];
+        assert_eq!(*date, d("2026-11-20"));
+        assert_eq!(
+            outcomes,
+            &[
+                review::Outcome {
+                    symbol: "RVA".into(),
+                    name: "A".into(),
+                    base: Some(100.0),
+                    end: Some((d("2026-12-18"), 110.0)),
+                    high: Some(130.0),
+                    low: Some(90.0),
+                },
+                review::Outcome {
+                    symbol: "RVB".into(),
+                    name: "B".into(),
+                    base: Some(50.0),
+                    end: Some((d("2026-12-01"), 40.0)),
+                    high: Some(40.0),
+                    low: Some(40.0),
+                },
+            ]
+        );
+        mark_reviewed(&pool, m, d("2026-11-20")).await.unwrap();
+        let due = due_reviews(&pool, m, d("2026-12-23")).await.unwrap();
+        assert_eq!(
+            due.iter().map(|(d, o)| (*d, o.len())).collect::<Vec<_>>(),
+            [(d("2026-11-23"), 1)]
+        );
     }
 }
