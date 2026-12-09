@@ -2,10 +2,11 @@
 //! 対象の指数は `MARKET`（`sp500` か `nikkei225`）で 1 つ選ぶ。
 //! 構成銘柄が取れないときは同期も価格の取得もせずに失敗する。
 //! 価格は 1 銘柄でも失敗したら、残りを続けたうえで終了コード 1 にする（CronJob の失敗として通知させる）。
-//! 最後に MVP 条件で銘柄を選び、該当があれば Slack に通知する（`mvp`、`notify`）。
+//! 最後に MVP 条件で銘柄を選び、該当があれば記録して Slack に通知する（`mvp`、`notify`）。
+//! 該当日から 1 か月が経った銘柄は、その間の値動きを Slack に報告する（`review`）。
 use anyhow::{Context, Result};
-use jiff::{Timestamp, tz::Offset};
-use market_collector::{config::Market, constituents, db, mvp, notify, yahoo};
+use jiff::{Timestamp, civil::Date, tz::Offset};
+use market_collector::{config::Market, constituents, db, mvp, notify, review, yahoo};
 use std::{env, process::ExitCode, time::Duration};
 
 fn env_or(name: &str, default: &str) -> String {
@@ -107,7 +108,14 @@ async fn main() -> Result<ExitCode> {
     if let Err(e) = &screened {
         eprintln!("mvp: {e:#}");
     }
-    if failed.is_empty() && screened.is_ok() {
+    let reviewed = match &screened {
+        Ok(Some(latest)) => review_due(&pool, &http, market, *latest).await,
+        _ => Ok(()),
+    };
+    if let Err(e) = &reviewed {
+        eprintln!("mvp review: {e:#}");
+    }
+    if failed.is_empty() && screened.is_ok() && reviewed.is_ok() {
         Ok(ExitCode::SUCCESS)
     } else {
         if !failed.is_empty() {
@@ -117,9 +125,21 @@ async fn main() -> Result<ExitCode> {
     }
 }
 
-/// MVP 条件を満たす銘柄を選び、1 つ以上あれば Slack に通知する。
-/// `API_HUB_URL` と `SLACK_CHANNEL` が無ければ、ログに出すだけにする。
-async fn screen(pool: &sqlx::PgPool, http: &reqwest::Client, market: Market) -> Result<()> {
+/// Slack の送り先。`API_HUB_URL` と `SLACK_CHANNEL` が無ければ `None`（ログに出すだけにする）。
+fn destination() -> Option<(String, String)> {
+    Some((
+        env::var("API_HUB_URL").ok()?,
+        env::var("SLACK_CHANNEL").ok()?,
+    ))
+}
+
+/// MVP 条件を満たす銘柄を選び、1 つ以上あれば記録して Slack に通知する。
+/// その指数の最新の取引日を返す（日足が無ければ `None`）。
+async fn screen(
+    pool: &sqlx::PgPool,
+    http: &reqwest::Client,
+    market: Market,
+) -> Result<Option<Date>> {
     let symbols = db::recent_bars(pool, market, mvp::WINDOW as i64 + 1).await?;
     let Some(date) = symbols
         .iter()
@@ -127,7 +147,7 @@ async fn screen(pool: &sqlx::PgPool, http: &reqwest::Client, market: Market) -> 
         .max()
     else {
         println!("mvp: no recent prices");
-        return Ok(());
+        return Ok(None);
     };
     let hits: Vec<notify::Hit> = symbols
         .into_iter()
@@ -149,11 +169,16 @@ async fn screen(pool: &sqlx::PgPool, http: &reqwest::Client, market: Market) -> 
             .join(", ")
     );
     if hits.is_empty() {
-        return Ok(());
+        return Ok(Some(date));
     }
-    let (Ok(api_hub), Ok(channel)) = (env::var("API_HUB_URL"), env::var("SLACK_CHANNEL")) else {
+    let pairs: Vec<(&str, &str)> = hits
+        .iter()
+        .map(|h| (h.symbol.as_str(), h.name.as_str()))
+        .collect();
+    db::record_signals(pool, market, date, &pairs).await?;
+    let Some((api_hub, channel)) = destination() else {
         println!("mvp: API_HUB_URL or SLACK_CHANNEL is not set; not notifying");
-        return Ok(());
+        return Ok(Some(date));
     };
     let text = notify::message(market, date, &hits);
     notify::send(
@@ -165,5 +190,33 @@ async fn screen(pool: &sqlx::PgPool, http: &reqwest::Client, market: Market) -> 
     )
     .await?;
     println!("mvp: notified {channel}");
+    Ok(Some(date))
+}
+
+/// 該当日から 1 か月が経った該当を、該当日ごとに 1 通にまとめて報告する。送れた日だけ報告済みにする。
+/// `latest` はその指数の最新の取引日。1 か月後の日がこれ以前になったものを報告する。
+async fn review_due(
+    pool: &sqlx::PgPool,
+    http: &reqwest::Client,
+    market: Market,
+    latest: Date,
+) -> Result<()> {
+    for (signal_date, outcomes) in db::due_reviews(pool, market, latest).await? {
+        let text = review::message(market, signal_date, &outcomes);
+        let Some((api_hub, channel)) = destination() else {
+            println!("mvp review: not notifying (no destination)\n{text}");
+            continue;
+        };
+        notify::send(
+            http,
+            &api_hub,
+            &channel,
+            &review::event_id(market, signal_date),
+            &text,
+        )
+        .await?;
+        db::mark_reviewed(pool, market, signal_date).await?;
+        println!("mvp review: {signal_date} notified {channel}");
+    }
     Ok(())
 }

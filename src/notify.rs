@@ -10,7 +10,7 @@ pub struct Hit {
     pub signal: Signal,
 }
 
-fn label(market: Market) -> &'static str {
+pub fn label(market: Market) -> &'static str {
     match market {
         Market::Sp500 => "S&P500",
         Market::Nikkei225 => "日経225",
