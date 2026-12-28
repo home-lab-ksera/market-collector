@@ -225,10 +225,118 @@ mod tests {
     }
 
     #[test]
+    fn skips_non_positive_closes_and_negative_volumes() {
+        let body = r#"{"chart":{"result":[{"meta":{"currency":"USD","gmtoffset":0},
+            "timestamp":[1767225600,1767312000,1767398400,1767484800],
+            "indicators":{"quote":[{"close":[0.0,-1.0,5.0,6.0],"volume":[10,10,-1,0]}]}}],"error":null}}"#;
+        let chart = parse(body, Timestamp::from_second(1768000000).unwrap()).unwrap();
+        assert_eq!(
+            chart.bars,
+            [DailyBar {
+                date: d("2026-01-04"),
+                close: 6.0,
+                volume: 0
+            }]
+        );
+    }
+
+    #[test]
     fn reports_api_error() {
         let body = r#"{"chart":{"result":null,"error":{"code":"Not Found","description":"No data found"}}}"#;
         let err = parse(body, Timestamp::now()).unwrap_err().to_string();
         assert!(err.contains("Not Found"), "{err}");
         assert!(parse("<html>", Timestamp::now()).is_err());
+    }
+
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    const OK_BODY: &str = r#"{"chart":{"result":[{"meta":{"currency":"USD","gmtoffset":0},
+        "timestamp":[1767225600],
+        "indicators":{"quote":[{"close":[10.0],"volume":[100]}]}}],"error":null}}"#;
+
+    fn serve(responses: Vec<(u16, &'static str)>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).to_string());
+                let reason = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    429 => "Too Many Requests",
+                    500 => "Internal Server Error",
+                    503 => "Service Unavailable",
+                    _ => "Error",
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (format!("http://{addr}"), requests)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fetch_succeeds_and_retries_transient_statuses() {
+        let (url, requests) = serve(vec![
+            (200, OK_BODY),
+            (429, ""),
+            (200, OK_BODY),
+            (503, ""),
+            (200, OK_BODY),
+        ]);
+        let client = Client::new(reqwest::Client::new(), url);
+        let chart = client.fetch("AAPL", "1mo").await.unwrap();
+        assert_eq!(chart.currency, "USD");
+        assert_eq!(chart.bars.len(), 1);
+        let chart = client.fetch("AAPL", "1mo").await.unwrap();
+        assert_eq!(chart.bars[0].close, 10.0);
+        let chart = client.fetch("AAPL", "1mo").await.unwrap();
+        assert_eq!(chart.currency, "USD");
+        let reqs = requests.lock().unwrap();
+        assert!(
+            reqs[0].starts_with("GET /v8/finance/chart/AAPL?range=1mo&interval=1d HTTP/1.1"),
+            "{}",
+            reqs[0]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fetch_fails_on_client_error_without_retry() {
+        let (url, requests) = serve(vec![(400, "bad")]);
+        let client = Client::new(reqwest::Client::new(), url);
+        let err = client.fetch("AAPL", "1mo").await.unwrap_err().to_string();
+        assert!(err.contains("AAPL") && err.contains("HTTP 400"), "{err}");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fetch_gives_up_after_four_attempts() {
+        let (url, requests) = serve(vec![(500, "x"), (500, "x"), (500, "x"), (500, "x")]);
+        let client = Client::new(reqwest::Client::new(), url);
+        let err = client.fetch("MSFT", "1mo").await.unwrap_err().to_string();
+        assert!(err.contains("MSFT") && err.contains("HTTP 500"), "{err}");
+        assert_eq!(requests.lock().unwrap().len(), 4);
     }
 }

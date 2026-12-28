@@ -80,6 +80,37 @@ mod tests {
     }
 
     #[test]
+    fn event_ids_are_stable_per_market_and_date() {
+        assert_eq!(
+            event_id(Market::Sp500, d("2026-11-20")),
+            "mvp-review:sp500:2026-11-20"
+        );
+        assert_eq!(
+            event_id(Market::Nikkei225, d("2026-11-20")),
+            "mvp-review:nikkei225:2026-11-20"
+        );
+    }
+
+    #[test]
+    fn counts_only_positive_changes_as_up() {
+        let o = |symbol: &str, end_close: f64| Outcome {
+            symbol: symbol.into(),
+            name: "社名".into(),
+            base: Some(100.0),
+            end: Some((d("2026-12-18"), end_close)),
+            high: None,
+            low: None,
+        };
+        let text = message(
+            Market::Sp500,
+            d("2026-11-20"),
+            &[o("A", 105.0), o("B", 103.0), o("C", 90.0), o("D", 100.0)],
+        );
+        assert!(text.contains("• *A* 社名　+5.0%（100 → 105）\n"), "{text}");
+        assert!(text.ends_with("平均 -0.5%・上昇 2/4 銘柄"), "{text}");
+    }
+
+    #[test]
     fn formats_outcomes() {
         let o = |symbol: &str, end: Option<(&str, f64)>| Outcome {
             symbol: symbol.into(),

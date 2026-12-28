@@ -109,6 +109,21 @@ mod tests {
     }
 
     #[test]
+    fn equal_closes_do_not_count_as_up_days() {
+        // 11 日上げ・1 日据え置き・3 日下げ。株価と出来高は条件を満たすが、上昇は 11 日。
+        let mut closes = vec![100.0];
+        for day in 1..=WINDOW {
+            let prev = closes[day - 1];
+            closes.push(match day {
+                4 => prev,
+                8 | 12 | 15 => prev - 0.5,
+                _ => prev + 2.0,
+            });
+        }
+        assert!(evaluate(&bars(&closes, 1_000, 1_300)).is_none());
+    }
+
+    #[test]
     fn uses_only_the_latest_sixteen_bars_and_needs_enough_history() {
         let mut closes = vec![500.0, 1.0];
         closes.extend(path(2.0, &[3, 7, 11]));
