@@ -77,6 +77,111 @@ pub async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    fn serve(responses: Vec<(u16, &'static str)>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        let len = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        while buf.len() < pos + 4 + len {
+                            let n = stream.read(&mut chunk).unwrap();
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        break;
+                    }
+                }
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).to_string());
+                let reason = match status {
+                    200 => "OK",
+                    409 => "Conflict",
+                    _ => "Internal Server Error",
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (format!("http://{addr}"), requests)
+    }
+
+    #[test]
+    fn event_ids_are_stable_per_market_and_date() {
+        let date: Date = "2026-11-20".parse().unwrap();
+        assert_eq!(event_id(Market::Sp500, date), "mvp:sp500:2026-11-20");
+        assert_eq!(
+            event_id(Market::Nikkei225, date),
+            "mvp:nikkei225:2026-11-20"
+        );
+    }
+
+    #[tokio::test]
+    async fn posts_notification_and_treats_conflict_as_sent() {
+        let (url, requests) = serve(vec![(200, "{}"), (409, "{}")]);
+        let http = reqwest::Client::new();
+        send(&http, &url, "C1", "evt-1", "hello").await.unwrap();
+        send(&http, &url, "C1", "evt-1", "hello").await.unwrap();
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[0].starts_with("POST /notifications HTTP/1.1"),
+            "{}",
+            reqs[0]
+        );
+        let body = reqs[0].split("\r\n\r\n").nth(1).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            payload,
+            json!({
+                "producer": "market-collector",
+                "event_id": "evt-1",
+                "channel": "C1",
+                "text": "hello",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_api_hub_errors() {
+        let (url, _) = serve(vec![(500, "boom")]);
+        let http = reqwest::Client::new();
+        let err = send(&http, &url, "C1", "evt-2", "hi")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("evt-2") && err.contains("500") && err.contains("boom"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn formats_hits() {

@@ -166,6 +166,10 @@ mod tests {
 |-
 | {{NasdaqSymbol|ccc}} || Gamma Inc. || Information Technology
 |-
+|| Ticker {{NyseSymbol|DDD}}
+|| [[Delta Corp]]
+|| Energy
+|-
 || no symbol row
 |}
 {| class="wikitable" id="changes"
@@ -186,9 +190,18 @@ mod tests {
                 ("AAA", "Alpha Corp"),
                 ("BBB-B", "Beta Holdings (Class B)"),
                 ("CCC", "Gamma Inc."),
+                ("DDD", "Delta Corp"),
             ]
         );
         assert!(parse_sp500("no table").is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_sp500_tickers() {
+        let table = |row: &str| format!("id=\"constituents\"\n|-\n|| {row}\n|| Name\n|}}\n");
+        assert!(parse_sp500(&table("{{NyseSymbol|}}")).is_err());
+        assert!(parse_sp500(&table("{{NyseSymbol|A A}}")).is_err());
+        assert!(parse_sp500(&table("{{NyseSymbol|AAA!}}")).is_err());
     }
 
     #[test]
@@ -196,6 +209,9 @@ mod tests {
         let csv = "日付,コード,社名,業種,セクター,ウエート\r\n\
             \"2026/10/30\",\"1001\",\"架空水産\",\"水産\",\"消費\",\"0.1000%\"\r\n\
             \"2026/10/30\",\"285A\",\"架空テック\",\"電気機器\",\"技術\",\"0.2000%\"\r\n\
+            \"2026/10/30\",\"12a4\",\"小文字コード\",\"水産\",\"消費\",\"0.1000%\"\r\n\
+            \"2026/10/30\",\"12345\",\"長いコード\",\"水産\",\"消費\",\"0.1000%\"\r\n\
+            \"2026/10/30\",\"12\",\"短いコード\",\"水産\",\"消費\",\"0.1000%\"\r\n\
             \"本資料は注記です。\"\r\n";
         let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode(csv);
         let got = parse_nikkei225(&sjis).unwrap();
@@ -231,5 +247,67 @@ mod tests {
             .collect();
         assert!(check_count(Market::Nikkei225, &many).is_ok());
         assert!(dedup([one.clone(), one].concat()).is_err());
+    }
+
+    #[tokio::test]
+    async fn fetch_downloads_and_validates_the_constituents() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut wiki =
+            String::from("{| class=\"wikitable\" id=\"constituents\"\n|-\n! Symbol\n! Name\n");
+        for i in 0..490 {
+            wiki.push_str(&format!(
+                "|-\n|| {{{{NyseSymbol|S{i:03}}}}}\n|| Company {i}\n"
+            ));
+        }
+        wiki.push_str("|}\n");
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wiki}",
+                wiki.len()
+            )
+            .unwrap();
+        });
+        let list = fetch(
+            &reqwest::Client::new(),
+            Market::Sp500,
+            &format!("http://{addr}"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(list.len(), 490);
+        assert_eq!(list[0].symbol, "S000");
+        assert_eq!(list[489].name, "Company 489");
+    }
+
+    #[tokio::test]
+    async fn fetch_fails_on_http_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            write!(
+                stream,
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        assert!(
+            fetch(
+                &reqwest::Client::new(),
+                Market::Sp500,
+                &format!("http://{addr}")
+            )
+            .await
+            .is_err()
+        );
     }
 }
